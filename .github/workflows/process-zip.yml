@@ -1,7 +1,7 @@
 name: Process ZIP inbox
 
-# Upload a ZIP to _inbox/ on main; this workflow checks it, extracts it into the repository,
-# deletes it, and commits the result. Rejected ZIPs are moved to _failed/ with a report.
+# Upload a ZIP to _inbox/ on main; this workflow checks it and proposes extracted/rejected-file changes
+# in a pull request. The default branch is never modified by this workflow.
 # Rules and limits live in scripts/process-zip-inbox.py. See docs/ZIP_INBOX_OPERATIONS.md.
 on:
   push:
@@ -14,15 +14,16 @@ concurrency:
   group: process-zip-inbox
   cancel-in-progress: false
 
-# Write access is needed only to commit the extracted files back to main.
+# Least privilege for a bot-authored remediation PR; no merge or deployment permission.
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
   process:
     name: Extract ZIPs from _inbox
-    # Never react to the bot's own commits; only ever run for main.
-    if: github.actor != 'github-actions[bot]' && github.ref == 'refs/heads/main'
+    # Run only from main; bot-created branch pushes cannot recursively invoke this workflow.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -33,39 +34,42 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: main
-          # Credentials are kept on purpose: the commit step below pushes with the built-in token.
+           # Keep credentials only for pushing the isolated PR branch.
           persist-credentials: true
+
+      - name: Create isolated work branch
+        run: |
+          BRANCH="automation/zip-inbox-${GITHUB_RUN_ID}"
+          git switch -c "$BRANCH"
+          echo "WORK_BRANCH=$BRANCH" >> "$GITHUB_ENV"
 
       - name: Extract ZIPs
         id: process
         continue-on-error: true
         run: python3 scripts/process-zip-inbox.py
 
-      - name: Commit results
+      - name: Commit results and open pull request
         if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           if git diff --cached --quiet; then
-            echo "Nothing to commit."
+            echo "Nothing to propose."
             exit 0
           fi
           # Defense in depth: never commit workflow or git-internal changes from an extraction.
-          if git diff --cached --name-only | grep -qE '^(\.github/|\.git/)'; then
+          if git diff --cached --name-only | grep -qE '^(\\.github/|\\.git/)'; then
             echo "::error title=Blocked::Staged changes touch .github/ or .git/; refusing to commit."
             exit 1
           fi
           git commit -m "Process ZIP inbox"
-          for attempt in 1 2 3; do
-            if git pull --rebase origin main && git push origin HEAD:main; then
-              exit 0
-            fi
-            echo "Push attempt $attempt failed; retrying."
-            sleep 5
-          done
-          echo "::error title=Push failed::Could not push the extraction commit. If main is protected, allow GitHub Actions to push."
-          exit 1
+          git push --set-upstream origin "$WORK_BRANCH"
+          gh pr create --base main --head "$WORK_BRANCH" \\
+            --title "Process ZIP inbox results" \\
+            --body "Automated ZIP inbox processing proposal. Extracted files and rejection reports are proposed for review; this workflow does not write to main, merge, or deploy. Please inspect the diff and CI before merging."
 
       - name: Report rejected ZIPs
         if: steps.process.outcome == 'failure'
